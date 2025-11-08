@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tech Shed Battery Test — MINIMAL (Auto Fallback, Set & Forget)</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial}
+  body{background:#EEEEEE;color:#111}
+  #topbar{position:fixed;left:0;right:0;top:0;display:flex;gap:8px;align-items:center;justify-content:flex-start;background:#111;color:#fff;padding:8px 12px;z-index:9999}
+  button{background:#1e88e5;border:0;color:#fff;padding:8px 12px;border-radius:10px;font-size:14px;cursor:pointer}
+  button.red{background:#e53935}
+  label{display:flex;align-items:center;gap:6px;font-size:12px;color:#ddd}
+  #phase{margin-left:auto;font-weight:600}
+  #log{position:fixed;left:0;right:0;bottom:0;background:#0f0f0f;color:#ddd;height:130px;overflow:auto;font-size:12px;padding:6px 10px;border-top:1px solid #222}
+  #stage{position:fixed;inset:48px 0 130px 0;display:flex;align-items:center;justify-content:center}
+  #idle{display:none;width:100%;height:100%;background:#EEEEEE;color:#333;display:flex;align-items:center;justify-content:center;font-size:18px}
+  #vidWrap{display:none;width:100%;height:100%;background:#000}
+  #vid{width:100%;height:100%;object-fit:cover;background:#000}
+  #scroll{display:none;width:100%;height:100%;overflow:auto;background:#111;color:#eaeaea}
+  .feed{padding:24px 16px 160px 16px}
+  .card{background:#161616;border-radius:16px;box-shadow:0 2px 10px rgba(0,0,0,.35);padding:16px;margin-bottom:16px}
+  .img{width:100%;aspect-ratio:16/9;border-radius:12px;background:linear-gradient(135deg,#ffd54f,#ef5350,#42a5f5)}
+  .txt{margin-top:10px;line-height:1.5;color:#d9d9d9}
+  #canvas{display:none;width:100%;height:100%}
+</style>
+</head>
+<body>
+<div id="topbar">
+  <button id="start" class="red">Start</button>
+  <button id="fs">Fullscreen</button>
+  <label><input type="checkbox" id="fast"> Fast mode (5s phases)</label>
+  <span id="phase">Idle (waiting)</span>
+</div>
+
+<div id="stage">
+  <div id="idle">Idle (light grey)</div>
+  <div id="vidWrap">
+    <video id="vid" muted playsinline preload="auto" loop>
+      <source src="TechShedTest.mp4" type="video/mp4">
+      <source src="TechShedTest.mov" type="video/quicktime">
+    </video>
+  </div>
+  <div id="scroll"><div id="feed" class="feed"></div></div>
+  <canvas id="canvas"></canvas>
+</div>
+
+<div id="log"></div>
+
+<script>
+(function(){
+  const btnStart = document.getElementById('start');
+  const btnFs = document.getElementById('fs');
+  const fast = document.getElementById('fast');
+  const phaseEl = document.getElementById('phase');
+  const logEl = document.getElementById('log');
+
+  const idle = document.getElementById('idle');
+  const vidWrap = document.getElementById('vidWrap');
+  const vid = document.getElementById('vid');
+  const scroll = document.getElementById('scroll');
+  const feed = document.getElementById('feed');
+  const canvas = document.getElementById('canvas');
+
+  let wakeLock = null;
+  let rafId = null;
+  let timerId = null;
+  let loop = false;
+  let useVideo = true; // auto-disables if autoplay is blocked
+
+  function log(s){
+    const t = new Date().toLocaleTimeString();
+    logEl.innerHTML = '['+t+'] '+s+'<br>'+logEl.innerHTML;
+  }
+
+  async function keepAwake(){
+    try{
+      if('wakeLock' in navigator){
+        wakeLock = await navigator.wakeLock.request('screen');
+        wakeLock.addEventListener('release', ()=>log('Wake Lock released'));
+        log('Wake Lock active');
+      } else {
+        log('Wake Lock API not available');
+      }
+    }catch(e){ log('Wake Lock error: '+e.message); }
+  }
+
+  function hideAll(){
+    idle.style.display = 'none';
+    vidWrap.style.display = 'none';
+    scroll.style.display = 'none';
+    canvas.style.display = 'none';
+  }
+
+  function buildFeedOnce(){
+    if(feed.childElementCount) return;
+    const para="Synthetic feed to simulate scrolling. Bright cards and mixed text stress layout and compositing. ";
+    for(let i=0;i<80;i++){
+      const card=document.createElement('div');
+      card.className='card';
+      const img=document.createElement('div');
+      img.className='img';
+      img.style.filter=`hue-rotate(${(i*33)%360}deg) saturate(1.2)`;
+      const txt=document.createElement('div');
+      txt.className='txt';
+      txt.textContent=para.repeat(3+(i%4));
+      card.appendChild(img); card.appendChild(txt); feed.appendChild(card);
+    }
+  }
+
+  // Synthetic "video-like" canvas: bright moving pattern approximating decode load
+  function doCanvasVideo(ms, next){
+    hideAll();
+    canvas.style.display = 'block';
+    phaseEl.textContent = 'Video (synthetic)';
+    log('Video autoplay blocked or file missing — using synthetic video');
+    const ctx = canvas.getContext('2d', {alpha:false});
+    function draw(ts){
+      canvas.width = Math.floor(canvas.clientWidth * devicePixelRatio);
+      canvas.height = Math.floor(canvas.clientHeight * devicePixelRatio);
+      const w = canvas.width, h = canvas.height;
+      const t = ts/1000;
+      // Multiple layers of movement to mimic motion content
+      for(let y=0;y<h;y+=8){
+        for(let x=0;x<w;x+=8){
+          const v = Math.sin((x+t*180)*0.02)+Math.cos((y-t*120)*0.025)+Math.sin((x+y+t*240)*0.015);
+          const g = Math.max(0, Math.min(255, Math.floor(128 + 64*v)));
+          // keep it bright overall
+          const r = Math.min(255, g + 80), b = Math.min(255, 255 - g/2);
+          ctx.fillStyle = 'rgb('+r+','+(255-g/3)+','+b+')';
+          ctx.fillRect(x,y,8,8);
+        }
+      }
+      if(loop){ rafId = requestAnimationFrame(draw); }
+    }
+    rafId = requestAnimationFrame(draw);
+    timerId = setTimeout(()=>{ cancelAnimationFrame(rafId); next(); }, ms);
+  }
+
+  function doVideo(ms, next){
+    if(!useVideo){ return doCanvasVideo(ms, next); }
+    hideAll();
+    vidWrap.style.display = 'block';
+    phaseEl.textContent = 'Video';
+    let started = false;
+    const startWatch = setTimeout(()=>{
+      if(!started){
+        log('Video could not start within 1s — disabling video for this session');
+        useVideo = false; // permanently fall back for the whole run
+        try{ vid.pause(); }catch{}
+        clearTimeout(startWatch);
+        doCanvasVideo(ms, next);
+      }
+    }, 1000);
+    vid.play().then(()=>{
+      started = true;
+      clearTimeout(startWatch);
+      log('Video playing');
+      timerId = setTimeout(()=>{ try{vid.pause();}catch{}; next(); }, ms);
+    }).catch(e=>{
+      clearTimeout(startWatch);
+      log('Video play() rejected: '+e.message+' — disabling video for this session');
+      useVideo = false;
+      doCanvasVideo(ms, next);
+    });
+  }
+
+  function doScroll(ms, next){
+    hideAll();
+    buildFeedOnce();
+    scroll.style.display = 'block';
+    phaseEl.textContent = 'Scroll';
+    log('Auto scrolling feed');
+    scroll.scrollTop = 0;
+    const start = performance.now();
+    function step(now){
+      const t = Math.min(1, (now - start)/ms);
+      const p = (t * 6) % 2;
+      const pos = p < 1 ? p : (2 - p);
+      scroll.scrollTop = pos * (feed.scrollHeight - scroll.clientHeight);
+      if(t < 1 && loop){ rafId = requestAnimationFrame(step); }
+    }
+    rafId = requestAnimationFrame(step);
+    timerId = setTimeout(()=>{ cancelAnimationFrame(rafId); next(); }, ms);
+  }
+
+  function doCanvas(ms, next){
+    hideAll();
+    canvas.style.display = 'block';
+    phaseEl.textContent = 'Animate';
+    log('Canvas animation');
+    const ctx = canvas.getContext('2d', {alpha:false});
+    function draw(ts){
+      canvas.width = Math.floor(canvas.clientWidth * devicePixelRatio);
+      canvas.height = Math.floor(canvas.clientHeight * devicePixelRatio);
+      const w = canvas.width, h = canvas.height;
+      const t = ts/1000, block = 16;
+      for(let y=0;y<h;y+=block){
+        for(let x=0;x<w;x+=block){
+          const v = Math.sin(x*0.04 + t*4) + Math.cos(y*0.05 - t*3);
+          const g = Math.max(0, Math.min(255, Math.floor(127 + 64*v)));
+          const r = g, b = (g*3)%255;
+          // keep it reasonably bright
+          ctx.fillStyle = 'rgb('+Math.min(255,r+40)+','+(255-g/2)+','+Math.min(255,b+40)+')';
+          ctx.fillRect(x,y,block,block);
+        }
+      }
+      if(loop){ rafId = requestAnimationFrame(draw); }
+    }
+    rafId = requestAnimationFrame(draw);
+    timerId = setTimeout(()=>{ cancelAnimationFrame(rafId); next(); }, ms);
+  }
+
+  function doIdle(ms, next){
+    hideAll();
+    idle.style.display = 'flex';
+    phaseEl.textContent = 'Idle';
+    log('Idle (light grey)');
+    timerId = setTimeout(next, ms);
+  }
+
+  function runOnce(){
+    const VIDEO_MS = fast.checked ? 5000 : 4*60*1000;
+    const SCROLL_MS= fast.checked ? 5000 : 6*60*1000;
+    const ANIM_MS  = fast.checked ? 5000 : 2*60*1000;
+    const IDLE_MS  = fast.checked ? 5000 : 3*60*1000;
+
+    doVideo(VIDEO_MS, ()=>{
+      doScroll(SCROLL_MS, ()=>{
+        doCanvas(ANIM_MS, ()=>{
+          doIdle(IDLE_MS, ()=>{
+            if(loop){ runOnce(); }
+          });
+        });
+      });
+    });
+  }
+
+  async function start(){
+    if(loop) return;
+    loop = true;
+    await keepAwake();
+    log('Starting MINIMAL (Auto Fallback) loop');
+    runOnce();
+  }
+
+  function stop(){
+    loop = false;
+    clearTimeout(timerId);
+    cancelAnimationFrame(rafId);
+    try{ vid.pause(); }catch{}
+    log('Stopped');
+  }
+
+  btnStart.addEventListener('click', ()=>{
+    if(!loop){ start(); btnStart.textContent='Stop'; btnStart.classList.remove('red'); }
+    else { stop(); btnStart.textContent='Start'; btnStart.classList.add('red'); }
+  });
+
+  btnFs.addEventListener('click', async ()=>{
+    try{
+      const el=document.documentElement;
+      if(document.fullscreenElement){ await document.exitFullscreen(); }
+      else { await el.requestFullscreen(); }
+    }catch(e){ log('Fullscreen error: '+e.message); }
+  });
+
+  document.addEventListener('visibilitychange', ()=>{
+    if(document.visibilityState==='visible' && wakeLock && wakeLock.released){ keepAwake(); }
+  });
+
+  // Show idle at boot
+  hideAll(); idle.style.display='flex';
+})();
+</script>
+</body>
+</html>
